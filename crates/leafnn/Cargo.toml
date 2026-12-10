@@ -2,6 +2,7 @@
 name = "leafnn"
 version.workspace = true
 edition.workspace = true
+repository.workspace = true
 description = "Command line for running and inspecting models on the Rockchip NPU"
 
 [dependencies]

@@ -2,6 +2,7 @@
 name = "leafnn-ppocr"
 version.workspace = true
 edition.workspace = true
+repository.workspace = true
 description = "PP-OCR text detection and recognition on the RKNPU"
 
 [dependencies]
