@@ -1,7 +1,10 @@
 //! Graph and tensor metadata from the RKNN configuration FlatBuffer.
 
+use std::ops::Range;
+
+use bytemuck::Pod;
+
 use crate::Error;
-use crate::bytes::Le;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelMetadata {
@@ -152,36 +155,154 @@ impl TensorRole {
     }
 }
 
+/// A graph input or output and where it lives in the model allocation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TensorBinding {
+    pub name: String,
+    pub data_type: TensorDataType,
+    pub format: TensorFormat,
+    pub physical_shape: Vec<u32>,
+    pub logical_shape: Vec<u32>,
+    pub scales: Vec<f32>,
+    pub zero_points: Vec<i32>,
+    pub byte_size: usize,
+    /// Byte offset in the model allocation.
+    pub offset: usize,
+}
+
+/// One graph operator and the contiguous task range that executes it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OperatorInfo {
+    pub op_type: String,
+    pub name: String,
+    pub task_start: u32,
+    pub task_count: u32,
+    /// Bytes of the non-weight inputs.
+    pub input_bytes: u64,
+    pub weight_bytes: u64,
+    pub output_bytes: u64,
+    pub output_shape: Vec<u32>,
+    pub output_type: Option<TensorDataType>,
+}
+
+impl SubgraphMetadata {
+    /// Bindings of the tensors at `indices` (graph inputs or outputs), for a
+    /// model allocation whose scratch memory of `scratch_size` bytes starts
+    /// at `scratch_offset`.
+    pub fn bindings(
+        &self,
+        indices: &[u32],
+        scratch_offset: usize,
+        scratch_size: usize,
+    ) -> Result<Vec<TensorBinding>, Error> {
+        indices
+            .iter()
+            .map(|&index| {
+                let tensor = self
+                    .tensors
+                    .get(index as usize)
+                    .ok_or(Error::Unsupported("graph I/O index out of range"))?;
+                let start = tensor.data_offset as usize;
+                let byte_size = tensor.byte_size as usize;
+                if start
+                    .checked_add(byte_size)
+                    .is_none_or(|end| end > scratch_size)
+                {
+                    return Err(Error::Unsupported("graph I/O outside scratch memory"));
+                }
+                Ok(TensorBinding {
+                    name: tensor.name.clone(),
+                    data_type: tensor.data_type,
+                    format: tensor.format,
+                    physical_shape: tensor.physical_shape.clone(),
+                    logical_shape: tensor.logical_shape.clone(),
+                    scales: tensor.scales.clone(),
+                    zero_points: tensor.zero_points.clone(),
+                    byte_size,
+                    offset: scratch_offset + start,
+                })
+            })
+            .collect()
+    }
+
+    /// Every operator with its task range and traffic.
+    pub fn operator_infos(&self) -> Vec<OperatorInfo> {
+        let bytes = |indices: &[u32], weights: bool| -> u64 {
+            indices
+                .iter()
+                .filter_map(|&index| self.tensors.get(index as usize))
+                .filter(|tensor| tensor.role.is_weight() == weights)
+                .map(|tensor| tensor.byte_size as u64)
+                .sum()
+        };
+        let mut task_start = 0;
+        self.operators
+            .iter()
+            .map(|operator| {
+                let task_count = operator.task_counts.first().copied().unwrap_or(0);
+                let output = operator
+                    .output_indices
+                    .first()
+                    .and_then(|&i| self.tensors.get(i as usize));
+                let info = OperatorInfo {
+                    op_type: operator.operator_type.clone().unwrap_or_default(),
+                    name: operator.name.clone().unwrap_or_default(),
+                    task_start,
+                    task_count,
+                    input_bytes: bytes(&operator.input_indices, false),
+                    weight_bytes: bytes(&operator.input_indices, true),
+                    output_bytes: bytes(&operator.output_indices, false),
+                    output_shape: output.map(|t| t.logical_shape.clone()).unwrap_or_default(),
+                    output_type: output.map(|t| t.data_type),
+                };
+                task_start += task_count;
+                info
+            })
+            .collect()
+    }
+}
+
+impl TensorBinding {
+    /// The tensor's byte range, checked against an allocation of
+    /// `allocation` bytes (bindings are public and may have been edited).
+    pub fn range(&self, allocation: usize) -> Result<Range<usize>, Error> {
+        let end = self
+            .offset
+            .checked_add(self.byte_size)
+            .ok_or(Error::SizeOverflow)?;
+        if end > allocation {
+            return Err(Error::TensorOutOfRange {
+                name: self.name.clone(),
+                offset: self.offset,
+                size: self.byte_size,
+            });
+        }
+        Ok(self.offset..end)
+    }
+}
+
 impl ModelMetadata {
     pub fn parse(config: &[u8]) -> Result<Self, Error> {
         if config.get(4..8) != Some(b"RKNN".as_slice()) {
             return Err(Error::Malformed("wrong file identifier"));
         }
-        let root = FlatTable::new(config, Le::u32(config, 0)? as usize)?;
+        let root = FlatTable::new(config, read::<u32>(config, 0)? as usize)?;
         let mut subgraphs = Vec::new();
         for subgraph in root.tables(config, 2)? {
             let mut tensors = Vec::new();
             for tensor in subgraph.tables(config, 0)? {
                 tensors.push(TensorMetadata {
                     name: tensor.string(config, 5)?.unwrap_or_default(),
-                    data_type: tensor.u8(config, 0, 0)?.into(),
-                    format: tensor.u8(config, 1, 0)?.into(),
-                    role: tensor.u8(config, 2, 0)?.into(),
-                    physical_shape: tensor.u32s(config, 3)?,
-                    logical_shape: tensor.u32s(config, 4)?,
-                    scales: tensor
-                        .words(config, 6)?
-                        .into_iter()
-                        .map(f32::from_le_bytes)
-                        .collect(),
-                    zero_points: tensor
-                        .words(config, 7)?
-                        .into_iter()
-                        .map(i32::from_le_bytes)
-                        .collect(),
-                    byte_size: tensor.u32(config, 8, 0)?,
-                    data_offset: tensor.u32(config, 9, 0)?,
-                    flags: tensor.u32(config, 12, 1)?,
+                    data_type: tensor.scalar(config, 0, 0u8)?.into(),
+                    format: tensor.scalar(config, 1, 0u8)?.into(),
+                    role: tensor.scalar(config, 2, 0u8)?.into(),
+                    physical_shape: tensor.vector(config, 3)?,
+                    logical_shape: tensor.vector(config, 4)?,
+                    scales: tensor.vector(config, 6)?,
+                    zero_points: tensor.vector(config, 7)?,
+                    byte_size: tensor.scalar(config, 8, 0u32)?,
+                    data_offset: tensor.scalar(config, 9, 0u32)?,
+                    flags: tensor.scalar(config, 12, 1u32)?,
                 });
             }
             let mut operators = Vec::new();
@@ -189,22 +310,22 @@ impl ModelMetadata {
                 operators.push(OperatorMetadata {
                     operator_type: operator.string(config, 1)?,
                     name: operator.string(config, 2)?,
-                    execution_kind: operator.u8(config, 3, 0)?,
-                    input_indices: operator.u32s(config, 4)?,
-                    output_indices: operator.u32s(config, 5)?,
-                    task_counts: operator.u32s(config, 9)?,
-                    task_flags: operator.u32s(config, 10)?,
+                    execution_kind: operator.scalar(config, 3, 0u8)?,
+                    input_indices: operator.vector(config, 4)?,
+                    output_indices: operator.vector(config, 5)?,
+                    task_counts: operator.vector(config, 9)?,
+                    task_flags: operator.vector(config, 10)?,
                 });
             }
             subgraphs.push(SubgraphMetadata {
                 tensors,
                 operators,
-                input_indices: subgraph.u32s(config, 2)?,
-                output_indices: subgraph.u32s(config, 3)?,
+                input_indices: subgraph.vector(config, 2)?,
+                output_indices: subgraph.vector(config, 3)?,
             });
         }
         Ok(Self {
-            schema_version: root.u32(config, 0, 0)?,
+            schema_version: root.scalar(config, 0, 0u32)?,
             target: root.string(config, 1)?,
             compiler: root.string(config, 5)?,
             platform: root.string(config, 6)?,
@@ -226,11 +347,11 @@ struct FlatTable {
 impl FlatTable {
     fn new(buf: &[u8], position: usize) -> Result<Self, Error> {
         let vtable = (position as i64)
-            .checked_sub(Le::i32(buf, position)? as i64)
+            .checked_sub(read::<i32>(buf, position)? as i64)
             .and_then(|value| usize::try_from(value).ok())
             .ok_or(Error::Malformed("vtable offset"))?;
-        let vtable_size = Le::u16(buf, vtable)? as usize;
-        let object_size = Le::u16(buf, vtable + 2)? as usize;
+        let vtable_size = read::<u16>(buf, vtable)? as usize;
+        let object_size = read::<u16>(buf, vtable + 2)? as usize;
         if vtable_size < 4 || !vtable_size.is_multiple_of(2) {
             return Err(Error::Malformed("vtable size"));
         }
@@ -251,7 +372,7 @@ impl FlatTable {
         if entry + 2 > self.vtable_size {
             return Ok(None);
         }
-        let offset = Le::u16(buf, self.vtable + entry)? as usize;
+        let offset = read::<u16>(buf, self.vtable + entry)? as usize;
         if offset == 0 {
             return Ok(None);
         }
@@ -261,16 +382,9 @@ impl FlatTable {
         Ok(Some(self.position + offset))
     }
 
-    fn u8(&self, buf: &[u8], slot: usize, default: u8) -> Result<u8, Error> {
-        match self.field(buf, slot, 1)? {
-            Some(position) => Ok(Le::array::<1>(buf, position)?[0]),
-            None => Ok(default),
-        }
-    }
-
-    fn u32(&self, buf: &[u8], slot: usize, default: u32) -> Result<u32, Error> {
-        match self.field(buf, slot, 4)? {
-            Some(position) => Le::u32(buf, position),
+    fn scalar<T: Pod>(&self, buf: &[u8], slot: usize, default: T) -> Result<T, Error> {
+        match self.field(buf, slot, size_of::<T>())? {
+            Some(position) => read(buf, position),
             None => Ok(default),
         }
     }
@@ -280,7 +394,7 @@ impl FlatTable {
         let Some(position) = self.field(buf, slot, 4)? else {
             return Ok(None);
         };
-        let relative = Le::u32(buf, position)? as usize;
+        let relative = read::<u32>(buf, position)? as usize;
         if relative == 0 {
             return Err(Error::Malformed("null offset"));
         }
@@ -291,7 +405,7 @@ impl FlatTable {
         let Some(position) = self.reference(buf, slot)? else {
             return Ok(None);
         };
-        let length = Le::u32(buf, position)? as usize;
+        let length = read::<u32>(buf, position)? as usize;
         let bytes = buf
             .get(position + 4..position + 4 + length)
             .ok_or(Error::Malformed("string outside buffer"))?;
@@ -300,35 +414,36 @@ impl FlatTable {
             .map_err(|_| Error::InvalidUtf8)
     }
 
-    /// Elements of a vector of 4-byte scalars, undecoded.
-    fn words(&self, buf: &[u8], slot: usize) -> Result<Vec<[u8; 4]>, Error> {
+    fn vector<T: Pod>(&self, buf: &[u8], slot: usize) -> Result<Vec<T>, Error> {
         let Some(position) = self.reference(buf, slot)? else {
             return Ok(Vec::new());
         };
-        let length = Le::u32(buf, position)? as usize;
+        let length = read::<u32>(buf, position)? as usize;
         (0..length)
-            .map(|index| Le::array::<4>(buf, position + 4 + index * 4))
+            .map(|index| read(buf, position + 4 + index * size_of::<T>()))
             .collect()
-    }
-
-    fn u32s(&self, buf: &[u8], slot: usize) -> Result<Vec<u32>, Error> {
-        Ok(self
-            .words(buf, slot)?
-            .into_iter()
-            .map(u32::from_le_bytes)
-            .collect())
     }
 
     fn tables(&self, buf: &[u8], slot: usize) -> Result<Vec<FlatTable>, Error> {
         let Some(position) = self.reference(buf, slot)? else {
             return Ok(Vec::new());
         };
-        let length = Le::u32(buf, position)? as usize;
+        let length = read::<u32>(buf, position)? as usize;
         (0..length)
             .map(|index| {
                 let element = position + 4 + index * 4;
-                FlatTable::new(buf, element + Le::u32(buf, element)? as usize)
+                FlatTable::new(buf, element + read::<u32>(buf, element)? as usize)
             })
             .collect()
     }
+}
+
+/// The `T` stored at `offset`, bounds-checked. FlatBuffers are little-endian,
+/// like every supported host (see the check in lib.rs).
+fn read<T: Pod>(buf: &[u8], offset: usize) -> Result<T, Error> {
+    let bytes = offset
+        .checked_add(size_of::<T>())
+        .and_then(|end| buf.get(offset..end))
+        .ok_or(Error::Malformed("offset outside buffer"))?;
+    Ok(bytemuck::pod_read_unaligned(bytes))
 }

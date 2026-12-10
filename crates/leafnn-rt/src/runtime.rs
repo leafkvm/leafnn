@@ -1,39 +1,7 @@
-use std::ops::Range;
-
 use crate::driver::{Device, MemoryCreate, Submit};
-use crate::metadata::{SubgraphMetadata, TensorDataType, TensorFormat};
+use crate::metadata::{OperatorInfo, TensorBinding};
 use crate::task::TaskDescriptor;
 use crate::{Buffer, Container, Error};
-
-/// A graph input or output and where it lives in the model allocation.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TensorBinding {
-    pub name: String,
-    pub data_type: TensorDataType,
-    pub format: TensorFormat,
-    pub physical_shape: Vec<u32>,
-    pub logical_shape: Vec<u32>,
-    pub scales: Vec<f32>,
-    pub zero_points: Vec<i32>,
-    pub byte_size: usize,
-    /// Byte offset in the model allocation.
-    pub offset: usize,
-}
-
-/// One graph operator and the contiguous task range that executes it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct OperatorInfo {
-    pub op_type: String,
-    pub name: String,
-    pub task_start: u32,
-    pub task_count: u32,
-    /// Bytes of the non-weight inputs.
-    pub input_bytes: u64,
-    pub weight_bytes: u64,
-    pub output_bytes: u64,
-    pub output_shape: Vec<u32>,
-    pub output_type: Option<TensorDataType>,
-}
 
 /// The NPU device, from which models are loaded.
 #[derive(Clone, Debug)]
@@ -86,11 +54,9 @@ impl Runtime {
             .checked_add(scratch_size)
             .ok_or(Error::SizeOverflow)?;
 
-        let inputs =
-            LoadedModel::bindings(graph, &graph.input_indices, scratch_offset, scratch_size)?;
-        let outputs =
-            LoadedModel::bindings(graph, &graph.output_indices, scratch_offset, scratch_size)?;
-        let operators = LoadedModel::operator_infos(graph);
+        let inputs = graph.bindings(&graph.input_indices, scratch_offset, scratch_size)?;
+        let outputs = graph.bindings(&graph.output_indices, scratch_offset, scratch_size)?;
+        let operators = graph.operator_infos();
 
         let mut tasks = self.device.allocate(
             container.tasks.len(),
@@ -162,7 +128,11 @@ impl LoadedModel {
         index: usize,
         fill: impl FnOnce(&mut [u8]) -> R,
     ) -> Result<R, Error> {
-        let range = Self::range(&self.inputs, index, "input", self.model.size)?;
+        let binding = self.inputs.get(index).ok_or(Error::NoTensor {
+            kind: "input",
+            index,
+        })?;
+        let range = binding.range(self.model.size)?;
         let mut access = self.model.memory.write_ranges([range]);
         let [data] = access.slices();
         Ok(fill(data))
@@ -170,7 +140,11 @@ impl LoadedModel {
 
     /// Lets `read` see output `index` as the NPU wrote it in the last run.
     pub fn read_output<R>(&self, index: usize, read: impl FnOnce(&[u8]) -> R) -> Result<R, Error> {
-        let range = Self::range(&self.outputs, index, "output", self.model.size)?;
+        let binding = self.outputs.get(index).ok_or(Error::NoTensor {
+            kind: "output",
+            index,
+        })?;
+        let range = binding.range(self.model.size)?;
         let access = self.model.readback.read_ranges([range]);
         let [data] = access.slices();
         Ok(read(data))
@@ -200,100 +174,5 @@ impl LoadedModel {
         self.device.submit(&mut submit)?;
         self.hardware_ns = submit.hardware_elapsed_time;
         Ok(())
-    }
-
-    /// The byte range of `bindings[index]`, checked against the allocation
-    /// (bindings are public and may have been edited).
-    fn range(
-        bindings: &[TensorBinding],
-        index: usize,
-        kind: &'static str,
-        allocation: usize,
-    ) -> Result<Range<usize>, Error> {
-        let binding = bindings.get(index).ok_or(Error::NoTensor { kind, index })?;
-        let end = binding
-            .offset
-            .checked_add(binding.byte_size)
-            .ok_or(Error::SizeOverflow)?;
-        if end > allocation {
-            return Err(Error::TensorOutOfRange {
-                name: binding.name.clone(),
-                offset: binding.offset,
-                size: binding.byte_size,
-            });
-        }
-        Ok(binding.offset..end)
-    }
-
-    fn bindings(
-        graph: &SubgraphMetadata,
-        indices: &[u32],
-        scratch_offset: usize,
-        scratch_size: usize,
-    ) -> Result<Vec<TensorBinding>, Error> {
-        indices
-            .iter()
-            .map(|&index| {
-                let tensor = graph
-                    .tensors
-                    .get(index as usize)
-                    .ok_or(Error::Unsupported("graph I/O index out of range"))?;
-                let start = tensor.data_offset as usize;
-                let byte_size = tensor.byte_size as usize;
-                if start
-                    .checked_add(byte_size)
-                    .is_none_or(|end| end > scratch_size)
-                {
-                    return Err(Error::Unsupported("graph I/O outside scratch memory"));
-                }
-                Ok(TensorBinding {
-                    name: tensor.name.clone(),
-                    data_type: tensor.data_type,
-                    format: tensor.format,
-                    physical_shape: tensor.physical_shape.clone(),
-                    logical_shape: tensor.logical_shape.clone(),
-                    scales: tensor.scales.clone(),
-                    zero_points: tensor.zero_points.clone(),
-                    byte_size,
-                    offset: scratch_offset + start,
-                })
-            })
-            .collect()
-    }
-
-    fn operator_infos(graph: &SubgraphMetadata) -> Vec<OperatorInfo> {
-        let bytes = |indices: &[u32], weights: bool| -> u64 {
-            indices
-                .iter()
-                .filter_map(|&index| graph.tensors.get(index as usize))
-                .filter(|tensor| tensor.role.is_weight() == weights)
-                .map(|tensor| tensor.byte_size as u64)
-                .sum()
-        };
-        let mut task_start = 0;
-        graph
-            .operators
-            .iter()
-            .map(|operator| {
-                let task_count = operator.task_counts.first().copied().unwrap_or(0);
-                let output = operator
-                    .output_indices
-                    .first()
-                    .and_then(|&i| graph.tensors.get(i as usize));
-                let info = OperatorInfo {
-                    op_type: operator.operator_type.clone().unwrap_or_default(),
-                    name: operator.name.clone().unwrap_or_default(),
-                    task_start,
-                    task_count,
-                    input_bytes: bytes(&operator.input_indices, false),
-                    weight_bytes: bytes(&operator.input_indices, true),
-                    output_bytes: bytes(&operator.output_indices, false),
-                    output_shape: output.map(|t| t.logical_shape.clone()).unwrap_or_default(),
-                    output_type: output.map(|t| t.data_type),
-                };
-                task_start += task_count;
-                info
-            })
-            .collect()
     }
 }

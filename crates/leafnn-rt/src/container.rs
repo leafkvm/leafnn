@@ -1,13 +1,16 @@
 use std::ops::Range;
 
+use bytemuck::{Pod, Zeroable};
+
 use crate::Error;
-use crate::bytes::Le;
 use crate::metadata::ModelMetadata;
 use crate::task::TaskDescriptor;
 
-/// Metadata from the first 64 bytes of an RKNN file.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// The first 64 bytes of an RKNN file.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Pod, Zeroable)]
 pub struct FileHeader {
+    pub magic: [u8; 8],
     pub version: u64,
     /// Bytes following the file header, excluding any signature trailer.
     pub declared_size: u64,
@@ -15,8 +18,9 @@ pub struct FileHeader {
     pub reserved: [u64; 5],
 }
 
-/// Section sizes from the second 64 bytes of an RKNN file.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Section sizes: the second 64 bytes of an RKNN file.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Pod, Zeroable)]
 pub struct ModelHeader {
     pub config_size: u32,
     pub task_size: u32,
@@ -48,47 +52,24 @@ pub struct Container {
 impl Container {
     pub const VERSION: u64 = 0x1004;
     const MAGIC: [u8; 8] = *b"RKNN\0\0\0\0";
-    const FILE_HEADER_SIZE: usize = 64;
-    const HEADERS_SIZE: usize = 128;
 
     pub fn parse(bytes: Vec<u8>) -> Result<Self, Error> {
-        if bytes.len() < Self::HEADERS_SIZE {
+        let file_end = size_of::<FileHeader>();
+        let headers_end = file_end + size_of::<ModelHeader>();
+        let Some(headers) = bytes.get(..headers_end) else {
             return Err(Error::Truncated {
-                needed: Self::HEADERS_SIZE,
+                needed: headers_end,
                 available: bytes.len(),
             });
-        }
-        let magic: [u8; 8] = Le::array(&bytes, 0)?;
-        if magic != Self::MAGIC {
-            return Err(Error::InvalidMagic(magic));
-        }
-        let version = Le::u64(&bytes, 8)?;
-        if version != Self::VERSION {
-            return Err(Error::UnsupportedVersion(version));
-        }
-        let mut file_reserved = [0u64; 5];
-        for (index, value) in file_reserved.iter_mut().enumerate() {
-            *value = Le::u64(&bytes, 24 + index * 8)?;
-        }
-        let file_header = FileHeader {
-            version,
-            declared_size: Le::u64(&bytes, 16)?,
-            reserved: file_reserved,
         };
-        let mut model_reserved = [0u32; 9];
-        for (index, value) in model_reserved.iter_mut().enumerate() {
-            *value = Le::u32(&bytes, 92 + index * 4)?;
+        let file_header: FileHeader = bytemuck::pod_read_unaligned(&headers[..file_end]);
+        let model_header: ModelHeader = bytemuck::pod_read_unaligned(&headers[file_end..]);
+        if file_header.magic != Self::MAGIC {
+            return Err(Error::InvalidMagic(file_header.magic));
         }
-        let model_header = ModelHeader {
-            config_size: Le::u32(&bytes, 64)?,
-            task_size: Le::u32(&bytes, 68)?,
-            task_count: Le::u32(&bytes, 72)?,
-            regcmd_size: Le::u32(&bytes, 76)?,
-            internal_size: Le::u32(&bytes, 80)?,
-            weight_size: Le::u32(&bytes, 84)?,
-            misc_size: Le::u32(&bytes, 88)?,
-            reserved: model_reserved,
-        };
+        if file_header.version != Self::VERSION {
+            return Err(Error::UnsupportedVersion(file_header.version));
+        }
 
         let mut sections: [Range<usize>; 5] = Default::default();
         let sizes = [
@@ -98,7 +79,7 @@ impl Container {
             model_header.weight_size,
             model_header.config_size,
         ];
-        let mut cursor = Self::HEADERS_SIZE;
+        let mut cursor = headers_end;
         for (section, size) in sections.iter_mut().zip(sizes) {
             let end = cursor
                 .checked_add(size as usize)
@@ -112,7 +93,7 @@ impl Container {
             *section = cursor..end;
             cursor = end;
         }
-        let computed = cursor - Self::FILE_HEADER_SIZE;
+        let computed = cursor - file_end;
         if file_header.declared_size != computed as u64 {
             return Err(Error::InvalidDeclaredSize {
                 declared: file_header.declared_size,
@@ -120,7 +101,7 @@ impl Container {
             });
         }
         let [tasks, regcmd, misc, weights, config] = sections;
-        if Le::array::<4>(&bytes, config.start + 4)? != *b"RKNN" {
+        if bytes.get(config.start + 4..config.start + 8) != Some(b"RKNN".as_slice()) {
             return Err(Error::Malformed("configuration FlatBuffer identifier"));
         }
         Ok(Self {

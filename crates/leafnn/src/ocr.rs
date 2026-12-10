@@ -42,7 +42,7 @@ impl OcrCommand {
         eprintln!("loaded in {:.0} ms", start.elapsed().as_secs_f64() * 1e3);
         let mut reports = Vec::new();
         for path in &self.images {
-            let image = Self::read_png(path)?;
+            let image = read_png(path)?;
             let mut wall_ms = Vec::new();
             let mut output = OcrOutput::default();
             for _ in 0..self.repeat.max(1) {
@@ -81,30 +81,29 @@ impl OcrCommand {
         }
         Ok(())
     }
+}
 
-    fn read_png(path: &PathBuf) -> Result<RgbImage> {
-        let file =
-            std::fs::File::open(path).wrap_err_with(|| format!("opening {}", path.display()))?;
-        let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
-        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-        let mut reader = decoder.read_info()?;
-        let Some(size) = reader.output_buffer_size() else {
-            bail!("{}: image too large", path.display());
-        };
-        let mut buffer = vec![0; size];
-        let info = reader.next_frame(&mut buffer)?;
-        let (width, height) = (info.width as usize, info.height as usize);
-        let pixels = &buffer[..info.buffer_size()];
-        let rgb = match info.color_type.samples() {
-            3 => pixels.to_vec(),
-            4 => pixels
-                .chunks_exact(4)
-                .flat_map(|p| [p[0], p[1], p[2]])
-                .collect(),
-            2 => pixels.chunks_exact(2).flat_map(|p| [p[0]; 3]).collect(),
-            1 => pixels.iter().flat_map(|&v| [v; 3]).collect(),
-            samples => bail!("{}: {samples} samples per pixel", path.display()),
-        };
-        Ok(RgbImage::new(width, height, rgb)?)
-    }
+fn read_png(path: &PathBuf) -> Result<RgbImage> {
+    let file = std::fs::File::open(path).wrap_err_with(|| format!("opening {}", path.display()))?;
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info()?;
+    let Some(size) = reader.output_buffer_size() else {
+        bail!("{}: image too large", path.display());
+    };
+    let mut buffer = vec![0; size];
+    let info = reader.next_frame(&mut buffer)?;
+    let (width, height) = (info.width as usize, info.height as usize);
+    let pixels = &buffer[..info.buffer_size()];
+    let rgb = match info.color_type.samples() {
+        3 => pixels.to_vec(),
+        4 => pixels
+            .chunks_exact(4)
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect(),
+        2 => pixels.chunks_exact(2).flat_map(|p| [p[0]; 3]).collect(),
+        1 => pixels.iter().flat_map(|&v| [v; 3]).collect(),
+        samples => bail!("{}: {samples} samples per pixel", path.display()),
+    };
+    Ok(RgbImage::new(width, height, rgb)?)
 }

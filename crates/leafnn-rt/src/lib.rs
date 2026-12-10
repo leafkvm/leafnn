@@ -6,7 +6,10 @@
 //! the vendor `rknpu` driver. Tensors are accessed in place, with cache
 //! maintenance limited to the tensor's own byte range.
 
-mod bytes;
+// RKNN files and the rknpu ABI are little-endian and are read in place.
+#[cfg(target_endian = "big")]
+compile_error!("leafnn-rt supports little-endian targets only");
+
 mod container;
 mod half;
 mod metadata;
@@ -20,15 +23,15 @@ mod runtime;
 pub use container::{Container, FileHeader, ModelHeader};
 pub use half::F16;
 pub use metadata::{
-    ModelMetadata, OperatorMetadata, SubgraphMetadata, TensorDataType, TensorFormat,
-    TensorMetadata, TensorRole,
+    ModelMetadata, OperatorInfo, OperatorMetadata, SubgraphMetadata, TensorBinding, TensorDataType,
+    TensorFormat, TensorMetadata, TensorRole,
 };
 pub use task::TaskDescriptor;
 
 #[cfg(target_os = "linux")]
 pub use driver::{Action, Buffer, Device, MemoryCreate, SubcoreTask, Submit};
 #[cfg(target_os = "linux")]
-pub use runtime::{LoadedModel, OperatorInfo, Runtime, TensorBinding};
+pub use runtime::{LoadedModel, Runtime};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

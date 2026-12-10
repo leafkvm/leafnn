@@ -97,7 +97,7 @@ impl InfoCommand {
 
 impl BenchCommand {
     pub fn run(self) -> Result<()> {
-        let (mut model, load_ms) = Loaded::model(&self.model)?;
+        let (mut model, load_ms) = load_model(&self.model)?;
         println!("loaded in {load_ms:.1} ms");
         // Per run: input write, submission wall time, NPU time, output read.
         let mut rows: Vec<[f64; 4]> = Vec::new();
@@ -150,7 +150,7 @@ impl BenchCommand {
 
 impl ProfileCommand {
     pub fn run(self) -> Result<()> {
-        let (mut model, _) = Loaded::model(&self.model)?;
+        let (mut model, _) = load_model(&self.model)?;
         // Run the whole model first, so every operator's inputs exist.
         model.run()?;
         model.run()?;
@@ -202,15 +202,10 @@ impl ProfileCommand {
     }
 }
 
-/// Model loading shared by the commands that run one.
-struct Loaded;
-
-impl Loaded {
-    /// Loads a model and returns it with the load time in milliseconds.
-    fn model(path: &PathBuf) -> Result<(LoadedModel, f64)> {
-        let bytes = std::fs::read(path).wrap_err_with(|| format!("reading {}", path.display()))?;
-        let start = Instant::now();
-        let model = Runtime::open()?.load(bytes)?;
-        Ok((model, start.elapsed().as_secs_f64() * 1e3))
-    }
+/// Loads a model and returns it with the load time in milliseconds.
+fn load_model(path: &PathBuf) -> Result<(LoadedModel, f64)> {
+    let bytes = std::fs::read(path).wrap_err_with(|| format!("reading {}", path.display()))?;
+    let start = Instant::now();
+    let model = Runtime::open()?.load(bytes)?;
+    Ok((model, start.elapsed().as_secs_f64() * 1e3))
 }

@@ -522,7 +522,7 @@ impl Logits {
         // SAFETY: NEON is part of the aarch64 baseline; elsewhere the passes
         // are plain functions.
         #[allow(unused_unsafe)]
-        let mut best = unsafe { Self::block_max(&blocks, used) };
+        let mut best = unsafe { block_max(&blocks, used) };
         for (t, best) in best.iter_mut().enumerate() {
             for &value in &tail_block[t * 16..t * 16 + tail] {
                 *best = (*best).max(value as i8);
@@ -530,7 +530,7 @@ impl Logits {
         }
         // SAFETY: as above.
         #[allow(unused_unsafe)]
-        let found = unsafe { Self::block_find(&blocks, &best) };
+        let found = unsafe { block_find(&blocks, &best) };
         Some(
             found
                 .into_iter()
@@ -549,75 +549,74 @@ impl Logits {
                 .collect(),
         )
     }
+}
 
-    /// Per time step, the maximum over all full 16-class blocks
-    /// (`i8::MIN` without any).
-    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-    fn block_max(blocks: &[&[u8]], used: usize) -> Vec<i8> {
-        #[cfg(target_arch = "aarch64")]
-        {
-            use std::arch::aarch64::*;
-            let mut acc = vec![vdupq_n_s8(i8::MIN); used];
-            for block in blocks {
-                for (acc, lanes) in acc.iter_mut().zip(block.chunks_exact(16)) {
-                    // SAFETY: `lanes` is 16 bytes.
-                    *acc = vmaxq_s8(*acc, unsafe { vld1q_s8(lanes.as_ptr().cast()) });
-                }
+/// Per time step, the maximum over all full 16-class blocks
+/// (`i8::MIN` without any).
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+fn block_max(blocks: &[&[u8]], used: usize) -> Vec<i8> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let mut acc = vec![vdupq_n_s8(i8::MIN); used];
+        for block in blocks {
+            for (acc, lanes) in acc.iter_mut().zip(block.chunks_exact(16)) {
+                // SAFETY: `lanes` is 16 bytes.
+                *acc = vmaxq_s8(*acc, unsafe { vld1q_s8(lanes.as_ptr().cast()) });
             }
-            let mut best = Vec::with_capacity(used);
-            for acc in acc {
-                best.push(vmaxvq_s8(acc));
-            }
-            best
         }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            let mut best = vec![i8::MIN; used];
-            for block in blocks {
-                for (best, lanes) in best.iter_mut().zip(block.chunks_exact(16)) {
-                    *best = lanes.iter().fold(*best, |m, &v| m.max(v as i8));
-                }
+        let mut best = Vec::with_capacity(used);
+        for acc in acc {
+            best.push(vmaxvq_s8(acc));
+        }
+        best
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut best = vec![i8::MIN; used];
+        for block in blocks {
+            for (best, lanes) in best.iter_mut().zip(block.chunks_exact(16)) {
+                *best = lanes.iter().fold(*best, |m, &v| m.max(v as i8));
             }
-            best
+        }
+        best
+    }
+}
+
+/// Per time step, the first class in the full blocks equal to `best`.
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+fn block_find(blocks: &[&[u8]], best: &[i8]) -> Vec<Option<usize>> {
+    let mut found = vec![None; best.len()];
+    let mut remaining = best.len();
+    for (b, block) in blocks.iter().enumerate() {
+        if remaining == 0 {
+            break;
+        }
+        for ((found, lanes), &best) in found.iter_mut().zip(block.chunks_exact(16)).zip(best) {
+            if found.is_some() {
+                continue;
+            }
+            #[cfg(target_arch = "aarch64")]
+            let lane = {
+                use std::arch::aarch64::*;
+                // SAFETY: `lanes` is 16 bytes.
+                let hit = vceqq_s8(unsafe { vld1q_s8(lanes.as_ptr().cast()) }, vdupq_n_s8(best));
+                let mut hits = [0u8; 16];
+                if vmaxvq_u8(hit) != 0 {
+                    // SAFETY: `hits` is 16 bytes.
+                    unsafe { vst1q_u8(hits.as_mut_ptr(), hit) };
+                }
+                hits.iter().position(|&h| h != 0)
+            };
+            #[cfg(not(target_arch = "aarch64"))]
+            let lane = lanes.iter().position(|&v| v as i8 == best);
+            if let Some(lane) = lane {
+                *found = Some(b * 16 + lane);
+                remaining -= 1;
+            }
         }
     }
-
-    /// Per time step, the first class in the full blocks equal to `best`.
-    #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-    fn block_find(blocks: &[&[u8]], best: &[i8]) -> Vec<Option<usize>> {
-        let mut found = vec![None; best.len()];
-        let mut remaining = best.len();
-        for (b, block) in blocks.iter().enumerate() {
-            if remaining == 0 {
-                break;
-            }
-            for ((found, lanes), &best) in found.iter_mut().zip(block.chunks_exact(16)).zip(best) {
-                if found.is_some() {
-                    continue;
-                }
-                #[cfg(target_arch = "aarch64")]
-                let lane = {
-                    use std::arch::aarch64::*;
-                    // SAFETY: `lanes` is 16 bytes.
-                    let hit =
-                        vceqq_s8(unsafe { vld1q_s8(lanes.as_ptr().cast()) }, vdupq_n_s8(best));
-                    let mut hits = [0u8; 16];
-                    if vmaxvq_u8(hit) != 0 {
-                        // SAFETY: `hits` is 16 bytes.
-                        unsafe { vst1q_u8(hits.as_mut_ptr(), hit) };
-                    }
-                    hits.iter().position(|&h| h != 0)
-                };
-                #[cfg(not(target_arch = "aarch64"))]
-                let lane = lanes.iter().position(|&v| v as i8 == best);
-                if let Some(lane) = lane {
-                    *found = Some(b * 16 + lane);
-                    remaining -= 1;
-                }
-            }
-        }
-        found
-    }
+    found
 }
 
 impl PreviousFrame {

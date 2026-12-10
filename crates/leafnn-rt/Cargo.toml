@@ -5,6 +5,7 @@ edition.workspace = true
 description = "Runtime for Rockchip RKNPU models (RKNN v0x1004 containers) on the rknpu driver"
 
 [dependencies]
+bytemuck.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
