@@ -3,6 +3,7 @@ name = "leafnn-rt"
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
+license.workspace = true
 description = "Runtime for Rockchip RKNPU models (RKNN v0x1004 containers) on the rknpu driver"
 
 [dependencies]

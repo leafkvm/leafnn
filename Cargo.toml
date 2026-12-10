@@ -6,6 +6,7 @@ resolver = "3"
 version = "0.1.0"
 edition = "2024"
 repository = "https://github.com/leafkvm/leafnn"
+license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 leafnn-types = { path = "crates/leafnn-types" }
