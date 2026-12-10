@@ -1,0 +1,248 @@
+name: Build
+
+# Compile check for leafnn. The Rust job cross-builds the workspace for
+# aarch64 against the newest SDK that br-external has published to its GitHub
+# Releases, inside leafkvm/leafkvm:dev, and runs the unit tests on the host.
+# The leafnn binary is kept as a short-lived workflow artifact. Nothing is
+# published to a release.
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Explicit bash runs steps with -o pipefail, so a failing build piped into
+# tee still fails its step.
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: leafkvm/leafkvm:dev
+  SDK_REPO: leafkvm/br-external
+
+jobs:
+  # The build image has no rustfmt, so formatting is checked with the
+  # runner's own toolchain.
+  format:
+    name: Format
+    runs-on: ubuntu-24.04
+    if: github.event_name != 'push' || !github.event.deleted
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check formatting
+        run: |
+          rustup component add rustfmt
+          cargo fmt --all --check
+
+  rust:
+    name: Rust (aarch64)
+    runs-on: ubuntu-24.04
+    if: github.event_name != 'push' || !github.event.deleted
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Host side of the container mounts: the SDK (2.3 GiB unpacked), the
+      # cargo home and the target dir. The cache paths include BUILD_DIR, so
+      # keep it fixed.
+      - name: Prepare build directory
+        run: |
+          echo "BUILD_DIR=$RUNNER_TEMP/build" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP"/build/{sdk,cargo,target,dist,logs}
+          # in-image <script> [args...]: runs a bash script in the build
+          # image, with the SDK, the cargo home, the target dir and the
+          # checkout mounted.
+          cat > "$RUNNER_TEMP/in-image" <<'EOF'
+          #!/bin/bash
+          script=$1
+          shift
+          # The image's entrypoint creates a user as root; bypass it and run
+          # as the runner's user so every file written stays the runner's.
+          exec docker run --rm \
+            --entrypoint bash \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e CARGO_HOME=/work/cargo \
+            -e RUSTUP_HOME=/opt/rustup \
+            -e CARGO_TARGET_DIR=/work/target \
+            -e BUILDROOT_OUTPUT=/work/output \
+            -v "$BUILD_DIR/sdk/output":/work/output:ro \
+            -v "$BUILD_DIR/cargo":/work/cargo \
+            -v "$BUILD_DIR/target":/work/target \
+            -v "$BUILD_DIR/dist":/work/dist \
+            -v "$GITHUB_WORKSPACE":/work/leafnn \
+            -w /work/leafnn \
+            "$IMAGE" \
+            -euo pipefail -c "$script" bash "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/in-image"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          df -h / "$RUNNER_TEMP"
+
+      - name: Resolve latest SDK release
+        id: sdk
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Newest published release whose dev-sdk.tar.zstd (or all of its
+          # .part-* pieces) has finished uploading. ($sdk is a jq variable.)
+          # shellcheck disable=SC2016
+          tag=$(gh api --paginate "repos/$SDK_REPO/releases?per_page=100" --jq '
+            .[] | select(.draft | not)
+            | [.assets[] | select(.name | test("^dev-sdk\\.tar\\.zstd(\\.part-[a-z]+)?$"))] as $sdk
+            | select(($sdk | length) > 0 and all($sdk[]; .state == "uploaded"))
+            | [.published_at, .tag_name] | @tsv' \
+            | sort -r | awk -F '\t' 'NR == 1 { print $2 }')
+          if [ -z "$tag" ]; then
+            echo "::error::No release of $SDK_REPO has a dev-sdk.tar.zstd asset"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          {
+            echo '### SDK'
+            echo
+            echo '| | |'
+            echo '|---|---|'
+            echo "| Release | [\`$tag\`](https://github.com/$SDK_REPO/releases/tag/$tag) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Download and unpack SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SDK_TAG: ${{ steps.sdk.outputs.tag }}
+        run: |
+          dl="$RUNNER_TEMP/sdk-download"
+          mkdir -p "$dl"
+          gh release download "$SDK_TAG" --repo "$SDK_REPO" --dir "$dl" \
+            --pattern 'dev-sdk.tar.zstd*'
+          ls -l "$dl"
+          # A tarball over 2 GiB is published as .part-* pieces.
+          if [ -e "$dl/dev-sdk.tar.zstd" ]; then
+            zstd -dc "$dl/dev-sdk.tar.zstd"
+          else
+            cat "$dl"/dev-sdk.tar.zstd.part-* | zstd -dc
+          fi | tar -C "$BUILD_DIR/sdk" -xf -
+          rm -rf "$dl"
+          ls -l "$BUILD_DIR/sdk/output"
+
+      - name: Pull build image
+        id: image
+        run: |
+          docker pull "$IMAGE"
+          echo "id=$(docker image inspect --format '{{.Id}}' "$IMAGE" | cut -d: -f2)" >> "$GITHUB_OUTPUT"
+          {
+            echo "| Image | \`$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE")\` |"
+            echo "| rustc | \`$(docker run --rm --entrypoint rustc "$IMAGE" --version)\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Restore cargo registry cache
+        id: cargo-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ env.BUILD_DIR }}/cargo/registry/index
+            ${{ env.BUILD_DIR }}/cargo/registry/cache
+            ${{ env.BUILD_DIR }}/cargo/git/db
+          key: cargo-home-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-home-v1-
+
+      # Dependencies only: the workspace crates are dropped before saving
+      # (see "Prune target dir"). A different SDK or image starts fresh.
+      - name: Restore target dir cache
+        id: target-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.BUILD_DIR }}/target
+          key: target-v1-${{ steps.sdk.outputs.tag }}-${{ steps.image.outputs.id }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.envrc') }}
+          restore-keys: target-v1-${{ steps.sdk.outputs.tag }}-${{ steps.image.outputs.id }}-
+
+      - name: Build for aarch64
+        id: build
+        run: |
+          in-image '
+            direnv allow .
+            # .envrc turns on incremental builds, which only bloat the cache
+            # here.
+            direnv exec . env CARGO_INCREMENTAL=0 cargo build --release --locked
+            /work/output/host/bin/aarch64-linux-strip \
+              -o /work/dist/leafnn \
+              /work/target/aarch64-unknown-linux-gnu/release/leafnn
+            ls -l /work/dist
+          ' 2>&1 | tee "$BUILD_DIR/logs/build.log"
+
+      # Without direnv, cargo builds for the host and can run the tests.
+      - name: Test on the host
+        id: test
+        run: |
+          in-image 'CARGO_INCREMENTAL=0 cargo test --locked' 2>&1 | tee "$BUILD_DIR/logs/test.log"
+
+      - name: Name artifacts
+        id: names
+        run: echo "prefix=leafnn-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.names.outputs.prefix }}-aarch64
+          path: ${{ env.BUILD_DIR }}/dist/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-logs
+          path: ${{ env.BUILD_DIR }}/logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # Pull requests only read the caches. A push saves them when its key
+      # missed: once per branch and Cargo.lock/SDK/image combination. Every
+      # branch can also restore the caches that main saved.
+      - name: Save cargo registry cache
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && (steps.build.outcome == 'success' || steps.build.outcome == 'failure') && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.BUILD_DIR }}/cargo/registry/index
+            ${{ env.BUILD_DIR }}/cargo/registry/cache
+            ${{ env.BUILD_DIR }}/cargo/git/db
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+      - name: Prune target dir
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && (steps.build.outcome == 'success' || steps.build.outcome == 'failure') && steps.target-cache.outputs.cache-hit != 'true' }}
+        run: |
+          # Workspace crates rebuild on almost every push anyway.
+          for t in "$BUILD_DIR/target/aarch64-unknown-linux-gnu/release" "$BUILD_DIR/target/debug"; do
+            rm -rf "$t"/incremental "$t"/leafnn "$t"/*.d
+            for dir in crates/*/; do
+              crate=$(basename "$dir")
+              crate=${crate//-/_}
+              rm -f "$t"/deps/"$crate"-* "$t"/deps/lib"$crate"-*
+            done
+          done
+          du -sh "$BUILD_DIR/target"
+
+      - name: Save target dir cache
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && (steps.build.outcome == 'success' || steps.build.outcome == 'failure') && steps.target-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.BUILD_DIR }}/target
+          key: ${{ steps.target-cache.outputs.cache-primary-key }}

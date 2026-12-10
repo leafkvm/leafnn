@@ -1,0 +1,19 @@
+[package]
+name = "leafnn"
+version.workspace = true
+edition.workspace = true
+description = "Command line for running and inspecting models on the Rockchip NPU"
+
+[dependencies]
+leafnn-ppocr.workspace = true
+leafnn-rt.workspace = true
+leafnn-types.workspace = true
+clap.workspace = true
+color-eyre.workspace = true
+dotenvy.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

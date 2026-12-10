@@ -1,0 +1,13 @@
+[package]
+name = "leafnn-rt"
+version.workspace = true
+edition.workspace = true
+description = "Runtime for Rockchip RKNPU models (RKNN v0x1004 containers) on the rknpu driver"
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix.workspace = true
+rk-dma-buf-mem.workspace = true

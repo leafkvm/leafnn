@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+
+if git diff --cached --name-only --diff-filter=ACMR | grep -qE '(^rustfmt\.toml$|\.rs$)'; then
+    echo "Checking rust format..."
+    cargo fmt --all --check
+fi

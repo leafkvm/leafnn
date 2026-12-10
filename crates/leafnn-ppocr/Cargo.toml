@@ -1,0 +1,11 @@
+[package]
+name = "leafnn-ppocr"
+version.workspace = true
+edition.workspace = true
+description = "PP-OCR text detection and recognition on the RKNPU"
+
+[dependencies]
+leafnn-rt.workspace = true
+leafnn-types.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
