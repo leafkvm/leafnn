@@ -1,0 +1,34 @@
+PP-OCRv6_small for the RV1126B NPU
+Copyright (c) 2026 LeafKVM Developers <i@kvm.rs>
+
+This recipe and the models it builds are licensed under the GNU Affero
+General Public License, version 3 only (LICENSE).
+
+The models are derived from PaddlePaddle's PP-OCRv6_small text detection and
+recognition models, which are licensed under the Apache License, Version 2.0
+(LICENSE-APACHE):
+
+  https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx
+    revision 28fe5895c24fd108c19eb3e8479f4ab385fbfc62
+  https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx
+    revision b8f84f0b80c529de40b4fbb3544b84fa7233a513
+
+build.py changes them as follows:
+- the input shapes are fixed and constant expressions folded;
+- detector: the two stride-2 transposed convolutions ending the head are
+  rewritten as 1x1 convolutions at quarter resolution, whose 16 output
+  channels are the 4x4 sub-pixels of the probability map;
+- detector: two convolutions of concatenated features are split into sums of
+  convolutions over the parts;
+- recognizer: the final Softmax is removed and the classifier (MatMul and
+  bias) is rewritten as a 1x1 convolution;
+- weights and activations are quantized to INT8 and the models compiled for
+  the RV1126B with RKNN Toolkit 2.
+
+The quantization was calibrated on screenshots from ScreenSpot
+(https://huggingface.co/datasets/bevaya/ScreenSpot, Apache-2.0) and on
+synthetic screens rendered by screens.py; neither is distributed with the
+models.
+
+The recognizer's character dictionary (PP-OCRv6_small_dict.txt) is taken
+unchanged from the upstream model's inference.yml.

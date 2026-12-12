@@ -1,0 +1,12 @@
+# build.py (x86-64 Linux, Python 3.12)
+rknn-toolkit2==2.5.0
+onnx==1.18.0
+onnxsim==0.4.36
+numpy==1.26.4
+pillow==13.0.0
+opencv-python-headless==4.10.0.84
+pyyaml==6.0.4
+# ScreenSpot screenshots (the last pyarrow that works with NumPy 1)
+pyarrow==20.0.0
+# screens.py
+playwright==1.63.0

@@ -30,7 +30,8 @@ env:
 
 jobs:
   # The build image has no rustfmt, so formatting is checked with the
-  # runner's own toolchain.
+  # runner's own toolchain. The model recipes need RKNN Toolkit 2 and their
+  # calibration screens to run, so CI only checks that they parse.
   format:
     name: Format
     runs-on: ubuntu-24.04
@@ -46,6 +47,9 @@ jobs:
         run: |
           rustup component add rustfmt
           cargo fmt --all --check
+
+      - name: Check that the recipe scripts parse
+        run: python3 -m py_compile recipes/*/*.py
 
   rust:
     name: Rust (aarch64)
