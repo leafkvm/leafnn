@@ -314,6 +314,7 @@ version = "0.1.0"
 dependencies = [
  "leafnn-rt",
  "leafnn-types",
+ "serde_json",
  "thiserror",
  "tracing",
 ]
@@ -335,6 +336,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

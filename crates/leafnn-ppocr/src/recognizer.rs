@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use leafnn_rt::LoadedModel;
-use leafnn_types::{OcrConfig, OcrTimings, Quad, Rect, TextLine};
+use leafnn_types::{ModelKind, ModelManifest, OcrConfig, OcrTimings, Quad, Rect, TextLine};
 
 use crate::Error;
 use crate::image::RgbImage;
@@ -23,6 +23,8 @@ pub struct Recognizer {
     pub step: usize,
     /// Class labels; 0 is the CTC blank.
     pub chars: Vec<String>,
+    /// Gap between packed lines that the models were calibrated with.
+    pub calibration_gap: Option<usize>,
     /// Text of lines seen before, by a hash of their resampled pixels.
     pub memory: BTreeMap<u64, String>,
 }
@@ -136,16 +138,22 @@ struct LineTexts {
 }
 
 impl Recognizer {
-    /// Normalization of the PP-OCR recognizers: `(v / 255 - 0.5) / 0.5`.
-    const MEAN: [f32; 3] = [127.5; 3];
-    const STD: [f32; 3] = [127.5; 3];
-
-    /// `models` holds one or more instances per input width, in any order.
-    /// `chars` are the class labels, 0 being the CTC blank.
-    pub fn new(models: Vec<LoadedModel>, chars: Vec<String>) -> Result<Self, Error> {
+    /// `models` holds one or more instances per input width, in any order,
+    /// each with its manifest. `chars` are the class labels, 0 being the CTC
+    /// blank.
+    pub fn new(
+        models: Vec<(LoadedModel, ModelManifest)>,
+        chars: Vec<String>,
+    ) -> Result<Self, Error> {
         let mut buckets: Vec<Bucket> = Vec::new();
-        let mut shared: Option<(InputLut, usize, usize)> = None;
-        for model in models {
+        let mut shared: Option<(InputLut, usize, usize, Option<usize>)> = None;
+        for (model, manifest) in models {
+            if manifest.kind != ModelKind::TextRecognizer {
+                return Err(Error::Model(format!(
+                    "expected a text recognizer, got a {:?}",
+                    manifest.kind
+                )));
+            }
             let (Some(input), Some(output)) = (model.inputs.first(), model.outputs.first()) else {
                 return Err(Error::Model(
                     "recognizer needs one input and one output".into(),
@@ -189,11 +197,11 @@ impl Recognizer {
                     chars.len()
                 )));
             }
-            let lut = InputLut::new(Quant::of(input)?, Self::MEAN, Self::STD);
-            let this = (lut, h as usize, width / steps);
+            let lut = InputLut::new(Quant::of(input)?, &manifest.input);
+            let this = (lut, h as usize, width / steps, manifest.pack_gap);
             if shared.as_ref().is_some_and(|first| *first != this) {
                 return Err(Error::Model(
-                    "recognizers differ in input encoding, height or step".into(),
+                    "recognizers differ in input encoding, height, step or calibration gap".into(),
                 ));
             }
             shared = Some(this);
@@ -206,7 +214,7 @@ impl Recognizer {
                 }),
             }
         }
-        let Some((lut, height, step)) = shared else {
+        let Some((lut, height, step, calibration_gap)) = shared else {
             return Err(Error::Model("no recognizer model".into()));
         };
         buckets.sort_by_key(|bucket| bucket.width);
@@ -216,6 +224,7 @@ impl Recognizer {
             height,
             step,
             chars,
+            calibration_gap,
             memory: BTreeMap::new(),
         })
     }
@@ -240,6 +249,7 @@ impl Recognizer {
             step,
             chars,
             memory,
+            ..
         } = &mut *self;
         let (lut, height, step, chars, memory) = (&*lut, *height, *step, &*chars, &*memory);
         let source = Mutex::new((quads, 0usize));
@@ -357,7 +367,7 @@ impl Recognizer {
                 step,
                 gap: config.pack_gap,
                 capacity: config.open_bins.max(1),
-                pad: [lut.table[0][128], lut.table[1][128], lut.table[2][128]],
+                pad: lut.pad,
             };
             let mut hashes = BTreeMap::new();
             let packing = || -> Result<(), Error> {

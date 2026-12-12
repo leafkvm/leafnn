@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use leafnn_rt::LoadedModel;
-use leafnn_types::{OcrConfig, OcrTimings, Point, Quad};
+use leafnn_types::{ModelKind, ModelManifest, OcrConfig, OcrTimings, Point, Quad};
 
 use crate::Error;
 use crate::geometry::Contour;
@@ -39,12 +39,13 @@ pub struct ProbMap {
 }
 
 impl Detector {
-    /// ImageNet normalization the PP-OCR detectors are trained with, in the
-    /// BGR channel order they are fed (see `InputLut`).
-    const MEAN: [f32; 3] = [0.485 * 255., 0.456 * 255., 0.406 * 255.];
-    const STD: [f32; 3] = [0.229 * 255., 0.224 * 255., 0.225 * 255.];
-
-    pub fn new(model: LoadedModel) -> Result<Self, Error> {
+    pub fn new(model: LoadedModel, manifest: &ModelManifest) -> Result<Self, Error> {
+        if manifest.kind != ModelKind::TextDetector {
+            return Err(Error::Model(format!(
+                "expected a text detector, got a {:?}",
+                manifest.kind
+            )));
+        }
         let (Some(input), Some(output)) = (model.inputs.first(), model.outputs.first()) else {
             return Err(Error::Model(
                 "detector needs one input and one output".into(),
@@ -77,7 +78,7 @@ impl Detector {
             )));
         }
         Ok(Self {
-            lut: InputLut::new(Quant::of(input)?, Self::MEAN, Self::STD),
+            lut: InputLut::new(Quant::of(input)?, &manifest.input),
             output: Quant::of(output)?,
             width: w as usize,
             height: h as usize,
@@ -109,7 +110,6 @@ impl Detector {
         let start = Instant::now();
         let (mw, mh) = (self.width, self.height);
         let lut = &self.lut;
-        let pad = [lut.table[0][0], lut.table[1][0], lut.table[2][0]];
         self.model.write_input(0, |input| {
             let rows_per = mh.div_ceil(threads);
             std::thread::scope(|scope| {
@@ -123,7 +123,7 @@ impl Detector {
                             let n = src.map_or(0, <[u8]>::len);
                             lut.convert(src.unwrap_or_default(), &mut row[..n]);
                             for px in row[n..].chunks_exact_mut(3) {
-                                px.copy_from_slice(&pad);
+                                px.copy_from_slice(&lut.pad);
                             }
                         }
                     });

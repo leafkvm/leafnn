@@ -9,5 +9,6 @@ description = "PP-OCR text detection and recognition on the RKNPU"
 [dependencies]
 leafnn-rt.workspace = true
 leafnn-types.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

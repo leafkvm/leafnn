@@ -111,13 +111,53 @@ pub struct OcrTimings {
     pub rec_reused: usize,
 }
 
+/// What a model is and how to feed it. A model's recipe writes this next to
+/// the `.rknn`, as `<model>.json`; fields it adds beyond these (such as
+/// where the model came from) are ignored here.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelManifest {
+    pub kind: ModelKind,
+    pub input: ImageInput,
+    /// For recognizers: pad columns between the text lines packed into one
+    /// calibration input. Running with the same gap matches what the
+    /// quantization saw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_gap: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelKind {
+    TextDetector,
+    TextRecognizer,
+}
+
+/// How 8-bit pixels become a model's image input: `(value - mean) / std`
+/// per model channel, with the channels in `order`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImageInput {
+    pub order: ChannelOrder,
+    pub mean: [f32; 3],
+    pub std: [f32; 3],
+    /// Pixel value (in every channel) that pads the input.
+    pub pad: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChannelOrder {
+    Rgb,
+    Bgr,
+}
+
 /// Model files of the OCR pipeline.
 #[derive(clap::Args, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OcrModels {
-    /// Detector model (.rknn).
+    /// Detector model (.rknn), with its manifest next to it (.json).
     #[arg(long)]
     pub det: PathBuf,
-    /// Recognizer models (.rknn), one per input width.
+    /// Recognizer models (.rknn), one per input width, each with its
+    /// manifest next to it (.json).
     #[arg(long, required = true, value_delimiter = ',')]
     pub rec: Vec<PathBuf>,
     /// Character dictionary of the recognizer, one entry per line.
@@ -202,5 +242,28 @@ impl Default for OcrConfig {
             reuse_tolerance: 0.2,
             reuse_tolerance_px: 2,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The manifest as a recipe writes it, extra fields included.
+    #[test]
+    fn parses_a_recipe_manifest() -> Result<(), serde_json::Error> {
+        let manifest: ModelManifest = serde_json::from_str(
+            r#"{
+                "kind": "text_recognizer",
+                "input": {"order": "bgr", "mean": [127.5, 127.5, 127.5], "std": [127.5, 127.5, 127.5], "pad": 128},
+                "pack_gap": 8,
+                "source": {"repo": "example/model", "revision": "0"}
+            }"#,
+        )?;
+        assert_eq!(manifest.kind, ModelKind::TextRecognizer);
+        assert_eq!(manifest.input.order, ChannelOrder::Bgr);
+        assert_eq!(manifest.input.pad, 128);
+        assert_eq!(manifest.pack_gap, Some(8));
+        Ok(())
     }
 }

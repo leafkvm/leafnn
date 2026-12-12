@@ -1,4 +1,5 @@
 use leafnn_rt::{TensorBinding, TensorDataType};
+use leafnn_types::{ChannelOrder, ImageInput};
 
 use crate::Error;
 
@@ -33,30 +34,51 @@ impl Quant {
 }
 
 /// Lookup from 8-bit pixel values to a model's native INT8 input, with the
-/// model's normalization `(value - mean) / std` folded in. PP-OCR models are
-/// trained on BGR images, so `table[c]` holds model channel `c` of BGR.
+/// model's normalization folded in: `table[c]` maps a pixel value to model
+/// channel `c`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputLut {
     pub table: [[u8; 256]; 3],
+    pub order: ChannelOrder,
+    /// The padding pixel, encoded.
+    pub pad: [u8; 3],
 }
 
 impl InputLut {
-    pub fn new(quant: Quant, mean: [f32; 3], std: [f32; 3]) -> Self {
+    pub fn new(quant: Quant, input: &ImageInput) -> Self {
         let mut table = [[0u8; 256]; 3];
         for (c, channel) in table.iter_mut().enumerate() {
             for (v, out) in channel.iter_mut().enumerate() {
-                *out = quant.quantize((v as f32 - mean[c]) / std[c]) as u8;
+                *out = quant.quantize((v as f32 - input.mean[c]) / input.std[c]) as u8;
             }
         }
-        Self { table }
+        let pad = [0, 1, 2].map(|c| table[c][input.pad as usize]);
+        Self {
+            table,
+            order: input.order,
+            pad,
+        }
     }
 
-    /// Converts RGB pixels to native BGR elements.
+    /// Converts RGB pixels to native elements in the model's channel order.
     pub fn convert(&self, rgb: &[u8], out: &mut [u8]) {
-        for (o, p) in out.chunks_exact_mut(3).zip(rgb.chunks_exact(3)) {
-            o[0] = self.table[0][p[2] as usize];
-            o[1] = self.table[1][p[1] as usize];
-            o[2] = self.table[2][p[0] as usize];
+        let [t0, t1, t2] = &self.table;
+        let pixels = out.chunks_exact_mut(3).zip(rgb.chunks_exact(3));
+        match self.order {
+            ChannelOrder::Rgb => {
+                for (o, p) in pixels {
+                    o[0] = t0[p[0] as usize];
+                    o[1] = t1[p[1] as usize];
+                    o[2] = t2[p[2] as usize];
+                }
+            }
+            ChannelOrder::Bgr => {
+                for (o, p) in pixels {
+                    o[0] = t0[p[2] as usize];
+                    o[1] = t1[p[1] as usize];
+                    o[2] = t2[p[0] as usize];
+                }
+            }
         }
     }
 }
