@@ -1,0 +1,61 @@
+{
+ "kind": "text_detector",
+ "input": {
+  "order": "bgr",
+  "mean": [
+   123.675,
+   116.28,
+   103.53
+  ],
+  "std": [
+   58.395,
+   57.120000000000005,
+   57.375
+  ],
+  "pad": 0
+ },
+ "model": "PP-OCRv6_small_det_1440x832",
+ "input_shape": [
+  1,
+  3,
+  832,
+  1440
+ ],
+ "source": {
+  "repo": "PaddlePaddle/PP-OCRv6_small_det_onnx",
+  "revision": "28fe5895c24fd108c19eb3e8479f4ab385fbfc62"
+ },
+ "calibration": {
+  "images": 262,
+  "screen_sets": 0,
+  "screenspot": 262,
+  "regions": 0
+ },
+ "toolkit": {
+  "name": "rknn-toolkit2",
+  "version": "2.5.0",
+  "config": {
+   "target_platform": "rv1126b",
+   "mini_rknn": true,
+   "optimization_level": 3,
+   "mean_values": [
+    [
+     123.675,
+     116.28,
+     103.53
+    ]
+   ],
+   "std_values": [
+    [
+     58.395,
+     57.120000000000005,
+     57.375
+    ]
+   ],
+   "quantized_dtype": "w8a8",
+   "quantized_algorithm": "kl_divergence",
+   "quantized_method": "channel"
+  }
+ },
+ "sha256": "dc9cf5305ca30312b9aa13cf0579c113009cccb32a25b56afbc80c25c3d9da13"
+}

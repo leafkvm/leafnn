@@ -2,25 +2,27 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Builds PP-OCRv6 small for the RV1126B NPU, in the form leafnn-ppocr runs.
 
-usage: python -I build.py --screens DIR [DIR ...] --work WORK --out OUT [--jobs N] [TARGET ...]
+usage: python -I build.py --screens DIR [DIR ...] --work WORK [--out OUT] [--jobs N] [TARGET ...]
 
 TARGET is any of the targets below (default: all):
-  det_1920x1088  full-frame text detector for 1920x1080 screens
-  det_1440x832   the same at 0.75 scale: faster, slightly less accurate
+  det_1920x1088  text detector for whole 1920x1080 screens
+  det_1440x832   text detector for screen regions up to 1440x832, and for
+                 whole screens scaled down to 0.75
+  det_640x640    text detector for screen regions up to 640x640
   rec_960        text recognizer, 48 x 960 input
 
 --screens: calibration screens rendered by screens.py, one directory per
-seed, in this order: --seed 7, 8, 9, 10, 11. Each target calibrates on the
-first few (see TARGETS); the full-size detector calibrates on ScreenSpot
-screenshots instead.
+seed, in this order: --seed 7, 8, 9, 10, 11. The recognizer calibrates on the
+first; the detectors calibrate on ScreenSpot screenshots.
 
 The upstream ONNX models and the ScreenSpot screenshots are downloaded into
 WORK at pinned revisions and checked against their SHA-256; edited graphs,
 calibration inputs and each target's build log also go there. RKNN
 Toolkit's calibration runs on one core, so targets build in parallel,
---jobs at a time (default: all). OUT receives for each target PP-OCRv6_small_<target>.rknn and its
-manifest (.json), the recognizer's dictionary (PP-OCRv6_small_dict.txt) and
-the license files that must accompany the models.
+--jobs at a time (default: all). OUT (default: models/ next to this script)
+receives for each target PP-OCRv6_small_<target>.rknn and its manifest
+(.json), the recognizer's dictionary (PP-OCRv6_small_dict.txt) and the
+license files that must accompany the models.
 
 Requires the packages in requirements.txt (RKNN Toolkit 2 runs on x86-64
 Linux with Python 3.12).
@@ -33,6 +35,7 @@ import math
 import multiprocessing
 import os
 import shutil
+import struct
 import sys
 import urllib.request
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -78,6 +81,45 @@ SCREENSPOT = dict(
     },
 )
 
+# Written next to the models as NOTICE, with LICENSE (their license,
+# AGPL-3.0) and LICENSE-APACHE (the upstream models' license).
+NOTICE = f"""PP-OCRv6_small for the RV1126B NPU
+Copyright (c) 2026 LeafKVM Developers <i@kvm.rs>
+
+This recipe and the models it builds are licensed under the GNU Affero
+General Public License, version 3 only (LICENSE).
+
+The models are derived from PaddlePaddle's PP-OCRv6_small text detection and
+recognition models, which are licensed under the Apache License, Version 2.0
+(LICENSE-APACHE):
+
+  https://huggingface.co/{UPSTREAM['det']['repo']}
+    revision {UPSTREAM['det']['revision']}
+  https://huggingface.co/{UPSTREAM['rec']['repo']}
+    revision {UPSTREAM['rec']['revision']}
+
+build.py changes them as follows:
+- the input shapes are fixed and constant expressions folded;
+- detector: the two stride-2 transposed convolutions ending the head are
+  rewritten as 1x1 convolutions at quarter resolution, whose 16 output
+  channels are the 4x4 sub-pixels of the probability map;
+- detector: two convolutions of concatenated features are split into sums of
+  convolutions over the parts;
+- recognizer: the final Softmax is removed and the classifier (MatMul and
+  bias) is rewritten as a 1x1 convolution;
+- weights and activations are quantized to INT8 and the models compiled for
+  the RV1126B with RKNN Toolkit 2.
+
+The quantization was calibrated on screenshots from ScreenSpot
+(https://huggingface.co/datasets/{SCREENSPOT['repo']}, Apache-2.0) and on
+synthetic screens rendered by screens.py; neither is distributed with the
+models.
+
+The recognizer's character dictionary (PP-OCRv6_small_dict.txt) is taken
+unchanged from the upstream model's inference.yml.
+"""
+
+
 # Paddle decodes images as BGR and normalizes them in that channel order:
 # ImageNet statistics for the detector, [-1, 1] for the recognizer.
 DET_INPUT = dict(order="bgr", mean=[0.485 * 255, 0.456 * 255, 0.406 * 255],
@@ -89,16 +131,21 @@ REC_INPUT = dict(order="bgr", mean=[127.5] * 3, std=[127.5] * 3, pad=128)
 # time (its --pack-gap), so the quantization sees the same kind of input.
 PACK_GAP = 8
 
-# Calibration choices are the ones that read the synthetic test screens best
-# end to end. The full-size detector calibrates min/max ("normal") on 105
-# ScreenSpot screenshots: more images widen the ranges and read worse, and KL
-# divergence did worse at this size while taking ten times longer. At 0.75
-# scale KL divergence on 63 synthetic screens did best. The recognizer
+# Calibration choices are the ones that read the synthetic test screens, and
+# regions cut from them, best end to end. The full-size detector calibrates
+# min/max ("normal") on 105 ScreenSpot screenshots: more images widen the
+# ranges and read worse, and KL divergence did worse at this size while taking
+# ten times longer. The smaller detectors calibrate KL divergence on every
+# ScreenSpot screenshot once: the 1440x832 one on whole screenshots, the
+# 640x640 one on a region of each (`regions`); fewer images, a random subset,
+# min/max, or whole 640x640 crops without padding read worse. The recognizer
 # calibrates KL divergence on lines of synthetic screens, which have line
 # boxes.
 TARGETS = {
     "det_1920x1088": dict(kind="det", height=1088, width=1920, algorithm="normal", screen_sets=0, screenspot=105),
-    "det_1440x832": dict(kind="det", height=832, width=1440, algorithm="kl_divergence", screen_sets=3, screenspot=0),
+    "det_1440x832": dict(kind="det", height=832, width=1440, algorithm="kl_divergence", screen_sets=0, screenspot=262),
+    "det_640x640": dict(kind="det", height=640, width=640, algorithm="kl_divergence", screen_sets=0, screenspot=0,
+                        regions=262),
     "rec_960": dict(kind="rec", height=48, width=960, algorithm="kl_divergence", screen_sets=1, screenspot=0),
 }
 
@@ -319,6 +366,50 @@ def prune(model):
 # ---------------------------------------------------------------- calibration
 
 
+def sample(real, count):
+    """`count` of the ScreenSpot screenshots, the same ones on every build (all
+    of them, in order, when `count` is their number)."""
+    rng = np.random.default_rng(0)
+    return [real[i] for i in sorted(rng.choice(len(real), count, replace=False))]
+
+
+def frame(png):
+    """A screenshot scaled down (area filter) to fit 1440x810, as RGB. Most of
+    ScreenSpot's are 2x captures (2560x1440 web pages, Retina macOS windows):
+    this brings their text near the size it has on a 1920x1080 screen, as
+    whole screenshots scaled to the 1440x832 detector have it too; regions
+    cut from them read best at this scale (better than at 1920x1080 or
+    1280x720)."""
+    import cv2
+
+    img = np.asarray(Image.open(png).convert("RGB"))
+    scale = min(1440 / img.shape[1], 810 / img.shape[0])
+    if scale < 1:
+        img = cv2.resize(img, (round(img.shape[1] * scale), round(img.shape[0] * scale)), interpolation=cv2.INTER_AREA)
+    return img
+
+
+def region_calibration(folder, pngs, height, width):
+    """Screen regions as a user might pick them to read, as leafnn-ppocr feeds
+    them to the detector: from each screenshot (as `frame` gives it), a
+    rectangle of random size and place, at most height x width, at its own
+    scale, padded with black at the bottom and right, as BGR."""
+    folder.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(1)
+    files = []
+    for png in pngs:
+        img = frame(png)
+        h = int(rng.integers(32, min(height, img.shape[0]) + 1))
+        w = int(rng.integers(64, min(width, img.shape[1]) + 1))
+        y, x = int(rng.integers(img.shape[0] - h + 1)), int(rng.integers(img.shape[1] - w + 1))
+        canvas = np.zeros((height, width, 3), np.uint8)
+        canvas[:h, :w] = img[y:y + h, x:x + w, ::-1]
+        path = folder / f"region_{len(files)}.png"
+        Image.fromarray(canvas).save(path)
+        files.append(path)
+    return files
+
+
 def det_calibration(folder, pngs, height, width):
     """Whole screens as leafnn-ppocr feeds them to the detector: scaled down
     (area filter) to fit height x width if larger, padded with black at the
@@ -383,6 +474,74 @@ def rec_calibration(folder, screens, width, limit=120):
     return files
 
 
+# ---------------------------------------------------------------- filling
+
+# RKNN Toolkit leaves some bytes of a .rknn file uninitialized: the file
+# header's reserved fields, and the padding of each weight tensor's
+# allocation past its shape (e.g. 512 bytes allocated for 16 used). Nothing
+# reads them; they are overwritten with this pattern so that the files carry
+# no leftover memory of the machine that built them.
+FILL = b"LEAFKVM-AGPLV3"
+ELEMENT_BYTES = {0: 2, 1: 4, 2: 1, 3: 1, 4: 2, 5: 2, 6: 4, 7: 8, 9: 1, 10: 2, 12: 4}  # by data type
+PLAIN_FORMATS = {0, 1, 2, 64}  # undefined, NHWC, NCHW, NC1HWC2
+WEIGHT_ROLES = {4, 8}
+
+
+def fill_uninitialized(path):
+    """Overwrites the bytes RKNN Toolkit leaves uninitialized in the .rknn file
+    at `path` with FILL, and returns how many. Weight tensors whose used size
+    is unclear (packed formats, 4-bit or unknown types) are left as they are.
+    The model metadata is a FlatBuffer after the weight section."""
+    data = bytearray(path.read_bytes())
+    _, task, _, regcmd, _, weight_size, misc = struct.unpack_from("<7I", data, 64)
+    weights = 128 + task + regcmd + misc
+
+    def u32(pos):
+        return struct.unpack_from("<I", data, pos)[0]
+
+    def table(ref):
+        """The field positions, by slot, of the table `ref` points to."""
+        pos = ref + u32(ref)
+        vtable = pos - struct.unpack_from("<i", data, pos)[0]
+        count = (struct.unpack_from("<H", data, vtable)[0] - 4) // 2
+        return {slot: pos + offset for slot, offset in enumerate(struct.unpack_from(f"<{count}H", data, vtable + 4))
+                if offset}
+
+    def vector(fields, slot):
+        """The element positions of the vector a table's field points to."""
+        if slot not in fields:
+            return []
+        start = fields[slot] + u32(fields[slot])
+        return [start + 4 + 4 * i for i in range(u32(start))]
+
+    def scalar(fields, slot, fmt):
+        return struct.unpack_from(fmt, data, fields[slot])[0] if slot in fields else 0
+
+    def fill(start, end):
+        for i in range(start, end):
+            data[i] = FILL[i % len(FILL)]
+        return end - start
+
+    filled = fill(24, 56)
+    for graph in vector(table(weights + weight_size), 2):
+        for ref in vector(table(graph), 0):
+            tensor = table(ref)
+            if scalar(tensor, 2, "<B") not in WEIGHT_ROLES:
+                continue
+            element = ELEMENT_BYTES.get(scalar(tensor, 0, "<B"))
+            shape = [u32(p) for p in vector(tensor, 3)]
+            size, offset = scalar(tensor, 8, "<I"), scalar(tensor, 9, "<I")
+            if element is None or scalar(tensor, 1, "<B") not in PLAIN_FORMATS or not shape:
+                continue
+            if offset + size > weight_size:
+                raise ValueError(f"{path}: a weight tensor lies outside the weight section")
+            used = element * math.prod(shape)
+            if used < size:
+                filled += fill(weights + offset + used, weights + offset + size)
+    path.write_bytes(data)
+    return filled
+
+
 # ---------------------------------------------------------------- build
 
 
@@ -406,9 +565,10 @@ def build(target, spec, screens, real, work, out):
         model = split_concat_conv(split_concat_conv(model, "Concat.0"), "Concat.2")
         pngs = [p for d in used for p in sorted(d.glob("*.png"))]
         if spec["screenspot"]:
-            rng = np.random.default_rng(0)
-            pngs += [real[i] for i in sorted(rng.choice(len(real), spec["screenspot"], replace=False))]
+            pngs += sample(real, spec["screenspot"])
         images = det_calibration(calibration, pngs, spec["height"], spec["width"])
+        if spec.get("regions"):
+            images += region_calibration(calibration, sample(real, spec["regions"]), spec["height"], spec["width"])
         manifest = dict(kind="text_detector", input=DET_INPUT)
     else:
         model = rec_head_conv(model)
@@ -430,6 +590,7 @@ def build(target, spec, screens, real, work, out):
     rknn_path = out / f"{NAME}_{target}.rknn"
     assert rknn.export_rknn(str(rknn_path)) == 0
     rknn.release()
+    print(f"filled {fill_uninitialized(rknn_path)} uninitialized bytes")
 
     from importlib.metadata import version
 
@@ -437,7 +598,8 @@ def build(target, spec, screens, real, work, out):
         model=f"{NAME}_{target}",
         input_shape=shape,
         source=dict(repo=UPSTREAM[kind]["repo"], revision=UPSTREAM[kind]["revision"]),
-        calibration=dict(images=len(images), screen_sets=spec["screen_sets"], screenspot=spec["screenspot"]),
+        calibration=dict(images=len(images), screen_sets=spec["screen_sets"], screenspot=spec["screenspot"],
+                         regions=spec.get("regions", 0)),
         toolkit=dict(name="rknn-toolkit2", version=version("rknn-toolkit2"), config=config),
         sha256=hashlib.sha256(rknn_path.read_bytes()).hexdigest(),
     )
@@ -450,7 +612,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--screens", type=Path, nargs="+", required=True)
     parser.add_argument("--work", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path, default=HERE / "models")
     parser.add_argument("--jobs", type=int, default=0, help="targets built at once (default: all)")
     parser.add_argument("targets", nargs="*", metavar="TARGET")
     args = parser.parse_args()
@@ -469,7 +631,8 @@ def main():
     # Downloads happen here, once, before the targets build side by side.
     for kind in sorted({TARGETS[t]["kind"] for t in targets} | {"rec"}):
         upstream(work, kind)
-    devices = {TARGETS[t].get("devices", "desktop") for t in targets if TARGETS[t]["screenspot"]}
+    devices = {TARGETS[t].get("devices", "desktop") for t in targets
+               if TARGETS[t]["screenspot"] or TARGETS[t].get("regions")}
     real = {d: screenspot(work, d) for d in devices}
 
     failed = []
@@ -500,7 +663,7 @@ def main():
     # The models are AGPL-3.0-only (LICENSE) and derived from Apache-2.0
     # upstream models (NOTICE, LICENSE-APACHE): both licenses go with them.
     shutil.copy(HERE / "LICENSE", out / "LICENSE")
-    shutil.copy(HERE / "NOTICE", out / "NOTICE")
+    (out / "NOTICE").write_text(NOTICE)
     shutil.copy(HERE.parent.parent / "LICENSE-APACHE", out / "LICENSE-APACHE")
 
 
