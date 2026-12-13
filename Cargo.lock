@@ -292,7 +292,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "leafnn"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "color-eyre",
@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "leafnn-ppocr"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "leafnn-rt",
  "leafnn-types",
@@ -321,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "leafnn-rt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "nix",
@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "leafnn-types"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "serde",

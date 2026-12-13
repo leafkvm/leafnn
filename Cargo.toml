@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 authors = ["LeafKVM Developers <i@kvm.rs>", "lazymio <mio@lazym.io>"]
 repository = "https://github.com/leafkvm/leafnn"
@@ -12,9 +12,9 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 # Keep these versions equal to the workspace version above: crates.io needs
 # them to publish, and the release workflow checks the tag against it.
-leafnn-types = { path = "crates/leafnn-types", version = "0.1.0" }
-leafnn-rt = { path = "crates/leafnn-rt", version = "0.1.0" }
-leafnn-ppocr = { path = "crates/leafnn-ppocr", version = "0.1.0" }
+leafnn-types = { path = "crates/leafnn-types", version = "0.2.0" }
+leafnn-rt = { path = "crates/leafnn-rt", version = "0.2.0" }
+leafnn-ppocr = { path = "crates/leafnn-ppocr", version = "0.2.0" }
 
 bytemuck = { version = "1.23", features = ["derive"] }
 clap = { version = "4.5", features = ["derive", "env"] }

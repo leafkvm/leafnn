@@ -153,9 +153,11 @@ pub enum ChannelOrder {
 /// Model files of the OCR pipeline.
 #[derive(clap::Args, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OcrModels {
-    /// Detector model (.rknn), with its manifest next to it (.json).
-    #[arg(long)]
-    pub det: PathBuf,
+    /// Detector models (.rknn), each with its manifest next to it (.json).
+    /// An image goes to the smallest that holds it at its own size; one
+    /// that none holds is scaled down to fit the one that shrinks it least.
+    #[arg(long, required = true, value_delimiter = ',')]
+    pub det: Vec<PathBuf>,
     /// Recognizer models (.rknn), one per input width, each with its
     /// manifest next to it (.json).
     #[arg(long, required = true, value_delimiter = ',')]

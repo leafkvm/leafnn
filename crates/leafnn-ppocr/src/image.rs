@@ -26,6 +26,28 @@ impl RgbImage {
         })
     }
 
+    /// The `region` of the image as an image of its own.
+    pub fn crop(&self, region: Rect) -> Result<RgbImage, Error> {
+        if region.x0 >= region.x1
+            || region.y0 >= region.y1
+            || region.x1 > self.width
+            || region.y1 > self.height
+        {
+            return Err(Error::Region {
+                region,
+                width: self.width,
+                height: self.height,
+            });
+        }
+        let row = (region.x1 - region.x0) * 3;
+        let mut data = Vec::with_capacity(row * (region.y1 - region.y0));
+        for y in region.y0..region.y1 {
+            let start = (y * self.width + region.x0) * 3;
+            data.extend_from_slice(&self.data[start..start + row]);
+        }
+        RgbImage::new(region.x1 - region.x0, region.y1 - region.y0, data)
+    }
+
     /// Area-filter downscale (like OpenCV's `INTER_AREA`), in bands of rows
     /// on `threads` threads.
     pub fn area_resize(&self, width: usize, height: usize, threads: usize) -> RgbImage {
