@@ -4,7 +4,15 @@ version.workspace = true
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
+authors.workspace = true
 description = "PP-OCR text detection and recognition on the RKNPU"
+readme = "README.md"
+keywords = ["ocr", "pp-ocr", "rockchip", "npu", "rknn"]
+categories = ["computer-vision", "artificial-intelligence", "hardware-support"]
+
+# docs.rs: document the target the crate runs on.
+[package.metadata.docs.rs]
+targets = ["aarch64-unknown-linux-gnu"]
 
 [dependencies]
 leafnn-rt.workspace = true

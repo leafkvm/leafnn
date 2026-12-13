@@ -490,8 +490,9 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rk-dma-buf-mem"
-version = "0.1.0"
-source = "git+https://github.com/leafkvm/rk-libs-rs?rev=v0.7.0#eb5d1fd94173c7b69ae34184c315785bcf924bba"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1aed23f8ac90b5ac2a74e5910a7a1fa3d644bbb0071bd1b2d2b77f49fdb6e8b8"
 dependencies = [
  "log",
  "nix",

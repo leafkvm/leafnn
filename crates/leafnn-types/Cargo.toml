@@ -4,6 +4,15 @@ version.workspace = true
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
+authors.workspace = true
+description = "Types shared by the leafnn crates and their users: OCR results and settings, model manifests"
+readme = "README.md"
+keywords = ["ocr", "rockchip", "npu"]
+categories = ["computer-vision"]
+
+# docs.rs: document the target the crate runs on.
+[package.metadata.docs.rs]
+targets = ["aarch64-unknown-linux-gnu"]
 
 [dependencies]
 clap.workspace = true

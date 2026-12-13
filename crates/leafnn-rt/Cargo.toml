@@ -4,7 +4,15 @@ version.workspace = true
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
+authors.workspace = true
 description = "Runtime for Rockchip RKNPU models (RKNN v0x1004 containers) on the rknpu driver"
+readme = "README.md"
+keywords = ["rockchip", "npu", "rknn", "rknpu", "inference"]
+categories = ["hardware-support", "artificial-intelligence", "os::linux-apis"]
+
+# docs.rs: document the target the crate runs on.
+[package.metadata.docs.rs]
+targets = ["aarch64-unknown-linux-gnu"]
 
 [dependencies]
 bytemuck.workspace = true

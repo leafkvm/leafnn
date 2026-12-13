@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
+authors.workspace = true
 description = "Command line for running and inspecting models on the Rockchip NPU"
+readme = "README.md"
+keywords = ["rockchip", "npu", "rknn", "ocr", "cli"]
+categories = ["command-line-utilities", "hardware-support", "computer-vision"]
 
 [dependencies]
 leafnn-ppocr.workspace = true
