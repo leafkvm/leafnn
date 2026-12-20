@@ -1,0 +1,25 @@
+[package]
+name = "leafnn-compiler"
+version.workspace = true
+edition = "2021"
+repository.workspace = true
+license = "AGPL-3.0-only"
+authors.workspace = true
+description = "In-memory execution plans, static RKNN export, and dynamic shape specialization built on rknpu2c-core"
+
+[features]
+default = []
+cli = ["dep:clap", "dep:rknpu2c-quant"]
+
+[[bin]]
+name = "leafnn-compile"
+path = "src/bin/leafnn-compile.rs"
+required-features = ["cli"]
+
+[dependencies]
+rknpu2c-core.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap = { workspace = true, optional = true }
+rknpu2c-quant = { workspace = true, optional = true }
