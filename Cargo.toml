@@ -16,12 +16,13 @@ leafnn-types = { path = "crates/leafnn-types", version = "0.1.0" }
 leafnn-rt = { path = "crates/leafnn-rt", version = "0.1.0" }
 leafnn-ppocr = { path = "crates/leafnn-ppocr", version = "0.1.0" }
 
-rknpu2c-core = { git = "https://github.com/yyzou-pku/rknpu2c.git", rev = "9c875d9" }
-rknpu2c-quant = { git = "https://github.com/yyzou-pku/rknpu2c.git", rev = "9c875d9", features = ["clap"] }
+rknpu2c-core = { git = "https://github.com/yyzou-pku/rknpu2c.git", rev = "f97ddb8" }
+rknpu2c-quant = { git = "https://github.com/yyzou-pku/rknpu2c.git", rev = "f97ddb8", features = ["clap"] }
 anyhow = "1.0"
 bytemuck = { version = "1.23", features = ["derive"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 color-eyre = "0.6"
+crc32fast = "1.5"
 dotenvy = "0.15"
 nix = { version = "0.31.2", features = ["ioctl", "fs"] }
 png = "0.18"

@@ -38,6 +38,68 @@ pub const PLAN_ARTIFACT_MAGIC: &[u8; 16] = b"RKNPU2C-PLAN-V1\0";
 /// Default shared uniform depthwise pool capacity (192 KiB, covers up to 1920x1088 GAP).
 pub const DEFAULT_UNIFORM_POOL_BYTES: usize = 192 * 1024;
 
+/// Constraint on a single tensor dimension checked before specialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DimBound {
+    /// Dimension must equal this exact value.
+    Fixed(usize),
+    /// Dimension must lie in `[min, max]` and satisfy `(dim - min) % step == 0` (`step >= 1`).
+    Range {
+        min: usize,
+        max: usize,
+        step: usize,
+    },
+}
+
+impl DimBound {
+    pub fn validate(&self, dim: usize, input_idx: usize, axis: usize) -> Result<()> {
+        match *self {
+            Self::Fixed(expected) => {
+                ensure!(
+                    dim == expected,
+                    "input {input_idx} axis {axis}: expected {expected}, got {dim}"
+                );
+            }
+            Self::Range { min, max, step } => {
+                ensure!(
+                    step >= 1 && min <= max,
+                    "input {input_idx} axis {axis}: invalid DimBound Range({min}..={max}, step={step})"
+                );
+                ensure!(
+                    (min..=max).contains(&dim) && (dim - min).is_multiple_of(step),
+                    "input {input_idx} axis {axis}: dim {dim} outside [{min}..={max}] (step={step})"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Per-input dimension constraints validated by [`Specializer::compile_shapes`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputShapeBounds {
+    pub dims: Vec<DimBound>,
+}
+
+impl InputShapeBounds {
+    pub fn new(dims: Vec<DimBound>) -> Self {
+        Self { dims }
+    }
+
+    pub fn validate(&self, shape: &[usize], input_idx: usize) -> Result<()> {
+        ensure!(
+            shape.len() == self.dims.len(),
+            "input {input_idx}: expected rank {}, got {}",
+            self.dims.len(),
+            shape.len()
+        );
+        for (axis, (bound, &dim)) in self.dims.iter().zip(shape).enumerate() {
+            bound.validate(dim, input_idx, axis)?;
+        }
+        Ok(())
+    }
+}
+
 /// Serializable frozen model template paired with a 64-byte-aligned resident weight bank.
 ///
 /// The template holds the shape-parametric Graph IR (with pre-packed static weights stripped),
@@ -52,6 +114,9 @@ pub struct PreparedModel {
     pub graph: Graph,
     pub prepacked: PrepackedCoefs,
     pub resident_size: u32,
+    pub resident_bank_crc32: u32,
+    #[serde(default)]
+    pub input_bounds: Vec<InputShapeBounds>,
     pub luts: Vec<(LutCacheKey, LutSpec)>,
 }
 
@@ -127,6 +192,7 @@ impl PreparedModel {
 
         let resident_size = u32::try_from(resident_bank.len())
             .context("resident_bank exceeds 4 GiB DMA address space")?;
+        let resident_bank_crc32 = crc32fast::hash(&resident_bank);
 
         Ok((
             Self {
@@ -138,6 +204,8 @@ impl PreparedModel {
                 graph: template_graph,
                 prepacked,
                 resident_size,
+                resident_bank_crc32,
+                input_bounds: Vec::new(),
                 luts,
             },
             resident_bank,
@@ -199,7 +267,31 @@ impl PreparedModel {
             bank.len().is_multiple_of(ALIGN_ARENA),
             "resident_bank is not {ALIGN_ARENA}-byte aligned"
         );
+        let actual_crc = crc32fast::hash(bank);
+        ensure!(
+            actual_crc == model.resident_bank_crc32,
+            "resident_bank CRC32 mismatch: expected {:#010x}, got {:#010x}",
+            model.resident_bank_crc32,
+            actual_crc
+        );
         Ok((model, bank))
+    }
+
+    /// Validate candidate input shapes against [`Self::input_bounds`] (when non-empty).
+    pub fn validate_input_shapes(&self, input_shapes: &[Vec<usize>]) -> Result<()> {
+        if self.input_bounds.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            input_shapes.len() == self.input_bounds.len(),
+            "expected {} input shape(s), got {}",
+            self.input_bounds.len(),
+            input_shapes.len()
+        );
+        for (idx, (bounds, shape)) in self.input_bounds.iter().zip(input_shapes).enumerate() {
+            bounds.validate(shape, idx)?;
+        }
+        Ok(())
     }
 }
 
@@ -221,12 +313,15 @@ pub struct ResidentPlan {
     pub dynamic_weights: Vec<u8>,
     pub task_count: u32,
     pub resident_size: u32,
+    pub resident_bank_crc32: u32,
     pub misc_offset: u32,
     pub weight_offset: u32,
     pub scratch_offset: u32,
     pub scratch_size: u32,
     pub regcmd_offset: u32,
     pub total_arena_size: u32,
+    /// Dynamic (per-execution) arena span starting at `resident_size` (`total_arena_size - resident_size`).
+    pub total_dynamic_bytes: u32,
     pub inputs: Vec<TensorBinding>,
     pub outputs: Vec<TensorBinding>,
     /// Stage timings in microseconds: `[shape+graph+engine, schedule, emit, verify, total]`.
@@ -280,6 +375,7 @@ impl Specializer {
         verify_commands: bool,
     ) -> Result<ResidentPlan> {
         let t0 = Instant::now();
+        self.model.validate_input_shapes(input_shapes)?;
         let mut graph = self.model.graph.clone();
         rewrite_input_shapes(&mut graph, input_shapes)?;
 
@@ -332,7 +428,7 @@ impl Specializer {
         let mut inputs = Vec::with_capacity(num_in);
         let mut outputs = Vec::with_capacity(io_ffis.len().saturating_sub(num_in));
         for (idx, (meta, name)) in io_ffis.into_iter().zip(io_names).enumerate() {
-            let binding = TensorBinding::from_io_meta(&meta, name);
+            let binding = TensorBinding::from_io_meta(&meta, name, sched.scratch_offset);
             if idx < num_in {
                 inputs.push(binding);
             } else {
@@ -344,6 +440,9 @@ impl Specializer {
             .regcmd_offset
             .checked_add(sched.regcmd_size)
             .context("total arena size overflow")?;
+        let total_dynamic_bytes = total_arena_size
+            .checked_sub(self.model.resident_size)
+            .context("total arena size smaller than resident_size")?;
 
         Ok(ResidentPlan {
             task_count: sched.task_packed.len() as u32,
@@ -352,12 +451,14 @@ impl Specializer {
             dynamic_misc,
             dynamic_weights,
             resident_size: self.model.resident_size,
+            resident_bank_crc32: self.model.resident_bank_crc32,
             misc_offset: sched.misc_offset,
             weight_offset: sched.weight_offset,
             scratch_offset: sched.scratch_offset,
             scratch_size: sched.internal_size,
             regcmd_offset: sched.regcmd_offset,
             total_arena_size,
+            total_dynamic_bytes,
             inputs,
             outputs,
             stage_us: [
